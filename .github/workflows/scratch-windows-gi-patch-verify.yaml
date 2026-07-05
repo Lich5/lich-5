@@ -1,18 +1,22 @@
 # -----------------------------------------------------------------------------
 # THROWAWAY / SCRATCH WORKFLOW -- not part of the release pipeline.
 #
-# Validates the gobject-introspection GC.compact patch (register_address /
-# unregister_address variant) against a genuine Windows MSYS2-built
-# gobject-introspection gem. The MSYS2/toolchain setup steps below are
-# lifted from build_installer in release-on-push-stable.yaml -- but this
-# job deliberately skips actions/checkout (no repo files are needed for
-# any step here) and pins Ruby explicitly rather than reading
-# .ruby-version from a checkout, since the whole point is to force this
-# specific Ruby version regardless of what the repo happens to be pinned
-# to. Manual trigger only -- never runs on push. Lives only on this
-# throwaway branch; delete the branch (and this file with it) once the
-# question it exists to answer is answered. No artifacts, no releases, no
-# side effects outside the runner.
+# Validates the real tools/patch-ruby-gnome-windows.ps1 script (not a copy of
+# its logic embedded here) against genuine pristine Windows MSYS2-built gems,
+# covering both ruby-gnome patches it applies:
+#   1. glib2 -- the property-retention fix (G_CHILD_SET), an independent,
+#      unrelated bug from #2, in a different gem. Verified with the same
+#      WeakRef-based reproduction Doug originally wrote for it.
+#   2. gobject-introspection -- the GC.compact patch (register_address /
+#      unregister_address variant).
+# The MSYS2/toolchain setup steps below are lifted from build_installer in
+# release-on-push-stable.yaml. Ruby version is pinned explicitly rather than
+# read from .ruby-version, since the whole point is to force this specific
+# Ruby version regardless of what the repo happens to be pinned to. Manual
+# trigger only -- never runs on push. Lives only on this throwaway branch;
+# delete the branch (and this file, and tools/patch-ruby-gnome-windows.ps1)
+# once the question it exists to answer is answered. No artifacts, no
+# releases, no side effects outside the runner.
 # -----------------------------------------------------------------------------
 name: "scratch: gobject-introspection patch verify (Windows)"
 
@@ -25,6 +29,11 @@ jobs:
     timeout-minutes: 60
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
       # --- Toolchain setup, adapted from build_installer in release-on-push-stable.yaml ---
       - name: Set up Ruby
         uses: ruby/setup-ruby@0dafeac902942906541bc140009cdbf32665b601 # v1.315.0
@@ -98,7 +107,7 @@ jobs:
           "PKG_CONFIG=$pkgc" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "PKG_CONFIG_PATH=$($msys)\ucrt64\lib\pkgconfig;$($msys)\lib\pkgconfig" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Install gtk3 gem (pulls in glib2 + gobject-introspection unpinned)
+      - name: Install gtk3 gem (pulls in glib2 + gobject-introspection unpinned, pristine)
         shell: powershell
         env:
           PATH: ${{ steps.vendormsys.outputs.path }}
@@ -110,126 +119,81 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Error "gtk3 gem install failed"; exit $LASTEXITCODE }
           gem list glib2 gobject-introspection gtk3
 
-      # --- Patch verification starts here ---
+      # --- Run the REAL script -- not embedded logic, the actual checked-out file ---
 
-      - name: Confirm gobject-introspection is genuinely pristine before patching
-        shell: powershell
-        env:
-          PATH: ${{ steps.vendormsys.outputs.path }}
-        run: |
-          $gemDir = (ruby -e "puts Gem::Specification.find_by_name('gobject-introspection').gem_dir")
-          "GI_GEM_DIR=$gemDir" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          $src = Join-Path $gemDir 'ext\gobject-introspection\rb-gi-loader.c'
-          if (!(Test-Path $src)) { Write-Error "source not found: $src"; exit 1 }
-          $marked = (Select-String -Path $src -Pattern 'rb_gc_register_address\(&data->rb_converter\)' -Quiet)
-          if ($marked) { Write-Error "gem already carries the patch marker -- expected pristine"; exit 1 }
-          Write-Host "Confirmed pristine: $src"
-
-      - name: Write patch script
-        shell: powershell
-        run: |
-          @'
-          p = ARGV[0]; s = File.read(p)
-          if s.include?("rb_gc_register_address(&data->rb_converter)")
-            puts "already patched (source)"; exit 0
-          end
-
-          def apply!(s, old, new, want)
-            n = s.scan(old).size
-            abort("anchor count=#{n} (expected #{want}); gobject-introspection version mismatch? #{old[0, 60].inspect}") unless n == want
-            want == 1 ? s.sub(old, new) : s.gsub(old, new)
-          end
-
-          boxed_comment = [
-            "    /* Root the converter Proc via the address of its storage, tied to this",
-            "     * entry's lifetime. It was previously cached as a bare VALUE in this",
-            "     * g_malloc'd struct, invisible to the GC, so GC.compact could invalidate",
-            "     * the cached reference and the next conversion would call rb_funcall on",
-            "     * stale memory. rb_gc_register_address keeps the reference valid across",
-            "     * GC and compaction; the matching rb_gc_unregister_address in the free",
-            "     * callback releases the Proc when this converter entry is replaced. */",
-            "    rb_gc_register_address(&data->rb_converter);\n",
-          ].join("\n")
-          object_comment =
-            "    /* See rg_s_register_boxed_class_converter. */\n" \
-            "    rb_gc_register_address(&data->rb_converter);\n"
-
-          s = apply!(s,
-            "static const gchar *boxed_class_converters_name = \"@@boxed_class_converters\";\n" \
-            "static const gchar *object_class_converters_name = \"@@object_class_converters\";\n",
-            "", 1)
-          s = apply!(s, "    VALUE rb_converters;\n", "", 2)
-          s = apply!(s,
-            "    rb_ary_delete(data->rb_converters, data->rb_converter);\n",
-            "    rb_gc_unregister_address(&data->rb_converter);\n", 2)
-          s = apply!(s, "    VALUE boxed_class_converters;\n", "", 1)
-          s = apply!(s,
-            "    boxed_class_converters = rb_cv_get(klass, boxed_class_converters_name);\n" \
-            "    rb_ary_push(boxed_class_converters, data->rb_converter);\n",
-            boxed_comment, 1)
-          s = apply!(s, "    VALUE object_class_converters;\n", "", 1)
-          s = apply!(s,
-            "    object_class_converters = rb_cv_get(klass, object_class_converters_name);\n" \
-            "    rb_ary_push(object_class_converters, data->rb_converter);\n",
-            object_comment, 1)
-          s = apply!(s,
-            "    rb_cv_set(RG_TARGET_NAMESPACE, boxed_class_converters_name, rb_ary_new());\n" \
-            "    rb_cv_set(RG_TARGET_NAMESPACE, object_class_converters_name, rb_ary_new());\n",
-            "", 1)
-          s = s.gsub(/\n\n\n+/, "\n\n")
-
-          File.write(p, s)
-          puts "patched source (register_address + cleanup applied)"
-          '@ | Set-Content -Path patch_gi.rb -Encoding utf8
-
-      - name: Apply patch
-        shell: powershell
-        env:
-          PATH: ${{ steps.vendormsys.outputs.path }}
-        run: |
-          ruby patch_gi.rb "$env:GI_GEM_DIR\ext\gobject-introspection\rb-gi-loader.c"
-          if ($LASTEXITCODE -ne 0) { Write-Error "patch step failed"; exit $LASTEXITCODE }
-          $marked = (Select-String -Path "$env:GI_GEM_DIR\ext\gobject-introspection\rb-gi-loader.c" -Pattern 'rb_gc_register_address\(&data->rb_converter\)' -Quiet)
-          if (!$marked) { Write-Error "patch marker absent after patch"; exit 1 }
-
-      - name: Recompile gobject-introspection extension
+      - name: Run tools/patch-ruby-gnome-windows.ps1 against pristine gems
         shell: powershell
         env:
           PATH: ${{ steps.vendormsys.outputs.path }}
           RI_DEVKIT: ''
-          CC: gcc
-          PKG_CONFIG: pkg-config
         run: |
-          Push-Location "$env:GI_GEM_DIR\ext\gobject-introspection"
-          ruby extconf.rb
-          if ($LASTEXITCODE -ne 0) { Write-Error "extconf.rb failed"; exit $LASTEXITCODE }
-          # Resolve make via PATH rather than hardcoding a binary name/path --
-          # the vendored PATH from vendormsys already puts the right make on
-          # PATH, the same way `gem install gtk3` above already relied on it.
-          make
-          if ($LASTEXITCODE -ne 0) { Write-Error "make failed"; exit $LASTEXITCODE }
-          if (!(Test-Path 'gobject_introspection.so')) { Write-Error "gobject_introspection.so not produced"; exit 1 }
-          Pop-Location
+          & .\tools\patch-ruby-gnome-windows.ps1
+          if ($LASTEXITCODE -ne 0) { Write-Error "patch-ruby-gnome-windows.ps1 failed"; exit $LASTEXITCODE }
 
-      - name: Install patched .so
+      - name: "Run the same script again (idempotency: both gems already patched)"
         shell: powershell
         env:
           PATH: ${{ steps.vendormsys.outputs.path }}
+          RI_DEVKIT: ''
         run: |
-          $built = "$env:GI_GEM_DIR\ext\gobject-introspection\gobject_introspection.so"
-          $loaded = (ruby -e "require 'gobject-introspection'; puts `$LOADED_FEATURES.grep(/gobject_introspection\.so\z/).first")
-          if (!$loaded) { Write-Error "could not resolve loaded gobject_introspection.so path"; exit 1 }
-          Copy-Item -Path $built -Destination $loaded -Force
-          Write-Host "Installed patched .so to $loaded"
+          & .\tools\patch-ruby-gnome-windows.ps1
+          if ($LASTEXITCODE -ne 0) { Write-Error "second run of patch-ruby-gnome-windows.ps1 failed"; exit $LASTEXITCODE }
 
       - name: Write validation script
         shell: powershell
         run: |
           @'
+          require "glib2"
           require "pango"
           require "weakref"
 
           failures = []
+
+          # Test 0: glib2 property-retention fix (Doug's original reproduction).
+          # Independent of the gobject-introspection tests below -- a different
+          # bug, in a different gem.
+          begin
+            leaf_class = Class.new(GLib::Object) { type_register }
+            source_class = Class.new(GLib::Object) do
+              type_register
+              install_property(GLib::Param::Object.new("obj", "obj", "obj", leaf_class,
+                GLib::Param::READABLE | GLib::Param::WRITABLE))
+              define_method(:obj=) { |value| @obj = value }
+              define_method(:obj) { @obj }
+            end
+            owner_class = Class.new(GLib::Object) do
+              type_register
+              install_property(GLib::Param::Object.new("obj", "obj", "obj", leaf_class,
+                GLib::Param::WRITABLE))
+              define_method(:obj=) { |_value| }
+            end
+
+            source = source_class.new
+            owner  = owner_class.new
+            leaf   = leaf_class.new
+            leaf_ref = WeakRef.new(leaf)
+            source.obj = leaf
+
+            binding = source.bind_property("obj", owner, "obj", GLib::BindingFlags::SYNC_CREATE)
+            binding.unbind
+
+            source.obj = nil
+            source = nil
+            leaf = nil
+            binding = nil
+
+            GC.start
+            GC.start(full_mark: true, immediate_sweep: true)
+
+            owner.freeze
+            if (leaf_ref.weakref_alive? rescue false)
+              puts "PASS: object-valued property wrapper retained across GC"
+            else
+              failures << "glib2 property-retention: object-valued property wrapper was garbage-collected"
+            end
+          rescue => e
+            failures << "glib2 property-retention test failed: #{e.class}: #{e.message}"
+          end
 
           # Test 1: deterministic re-registration crash repro (fork not available
           # on Windows Ruby the same way; use a subprocess instead so a real
