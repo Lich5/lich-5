@@ -1,0 +1,313 @@
+# -----------------------------------------------------------------------------
+# THROWAWAY / SCRATCH WORKFLOW -- not part of the release pipeline.
+#
+# Validates the gobject-introspection GC.compact patch (register_address /
+# unregister_address variant) against a genuine Windows MSYS2-built
+# gobject-introspection gem. The MSYS2/toolchain setup steps below are
+# lifted from build_installer in release-on-push-stable.yaml -- but this
+# job deliberately skips actions/checkout (no repo files are needed for
+# any step here) and pins Ruby explicitly rather than reading
+# .ruby-version from a checkout, since the whole point is to force this
+# specific Ruby version regardless of what the repo happens to be pinned
+# to. Manual trigger only -- never runs on push. Lives only on this
+# throwaway branch; delete the branch (and this file with it) once the
+# question it exists to answer is answered. No artifacts, no releases, no
+# side effects outside the runner.
+# -----------------------------------------------------------------------------
+name: "scratch: gobject-introspection patch verify (Windows)"
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      # --- Toolchain setup, adapted from build_installer in release-on-push-stable.yaml ---
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@0dafeac902942906541bc140009cdbf32665b601 # v1.315.0
+        with:
+          ruby-version: '4.0.5' # forced -- Doug tests ahead of Recommended/Min, not the repo's .ruby-version (4.0.3)
+          bundler-cache: false
+
+      - name: Install MSYS2 into app tree
+        shell: powershell
+        run: |
+          choco feature disable -n=showDownloadProgress
+          choco install -y --limit-output msys2 --params '"/InstallDir:C:\Ruby4Lich5\msys64 /NoUpdate"'
+
+      - name: Build sanitized PATH for vendored MSYS2
+        id: vendormsys
+        shell: powershell
+        run: |
+          $msys = 'C:\Ruby4Lich5\msys64'
+          if (!(Test-Path $msys)) { Write-Error "Expected $msys to exist at this point"; exit 1 }
+          $orig = $env:Path -split ';'
+          $filtered = $orig | Where-Object {
+            $_ -and
+            ($_ -notlike '*\Ruby\*\x64\msys64\*') -and
+            ($_ -ne 'C:\mingw64\bin') -and
+            ($_ -notmatch '^C:\\Strawberry(\\|$)')
+          }
+          $san = @("$msys\ucrt64\bin","$msys\usr\bin") + $filtered
+          $joined = ($san -join ';')
+          "PATH_VENDOR_MSYS=$joined" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "path=$joined" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "RI_DEVKIT=" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Initialize MSYS2 (minimal UCRT64; no meta toolchain)
+        shell: powershell
+        env:
+          PATH: ${{ steps.vendormsys.outputs.path }}
+          RI_DEVKIT: ''
+        run: |
+          $msys   = 'C:\Ruby4Lich5\msys64'
+          $pacman = Join-Path $msys 'usr\bin\pacman.exe'
+          if (!(Test-Path $pacman)) { Write-Error "pacman not found at $pacman"; exit 1 }
+
+          $env:MSYSTEM = 'UCRT64'
+          & $pacman -Sy --noconfirm
+          & $pacman -S --needed --noconfirm `
+            mingw-w64-ucrt-x86_64-gcc `
+            mingw-w64-ucrt-x86_64-gcc-libs `
+            mingw-w64-ucrt-x86_64-make `
+            mingw-w64-ucrt-x86_64-pkgconf `
+            mingw-w64-ucrt-x86_64-gobject-introspection `
+            mingw-w64-ucrt-x86_64-sqlite3 `
+            mingw-w64-ucrt-x86_64-gtk3 `
+            make
+
+      - name: Dependency validation (toolchain & pkg-config)
+        shell: powershell
+        env:
+          PATH: ${{ steps.vendormsys.outputs.path }}
+          RI_DEVKIT: ''
+        run: |
+          $msys = 'C:\Ruby4Lich5\msys64'
+          $gcc  = Join-Path $msys 'ucrt64\bin\gcc.exe'
+          $pkgc = Join-Path $msys 'ucrt64\bin\pkg-config.exe'
+          if (!(Test-Path $gcc))  { Write-Error "vendored gcc not found at $gcc"; exit 1 }
+          if (!(Test-Path $pkgc)) { Write-Error "vendored pkg-config not found at $pkgc"; exit 1 }
+          & $gcc --version | Select-Object -First 1
+          cmd /c `"$pkgc`" --print-errors --exists gtk+-3.0
+          if ($LASTEXITCODE -ne 0) { Write-Error "pkg-config cannot resolve gtk+-3.0"; exit 1 }
+
+          "CC=$gcc"          | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "PKG_CONFIG=$pkgc" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "PKG_CONFIG_PATH=$($msys)\ucrt64\lib\pkgconfig;$($msys)\lib\pkgconfig" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install gtk3 gem (pulls in glib2 + gobject-introspection unpinned)
+        shell: powershell
+        env:
+          PATH: ${{ steps.vendormsys.outputs.path }}
+          RI_DEVKIT: ''
+          CC: gcc
+          PKG_CONFIG: pkg-config
+        run: |
+          gem install gtk3 --no-document
+          if ($LASTEXITCODE -ne 0) { Write-Error "gtk3 gem install failed"; exit $LASTEXITCODE }
+          gem list glib2 gobject-introspection gtk3
+
+      # --- Patch verification starts here ---
+
+      - name: Confirm gobject-introspection is genuinely pristine before patching
+        shell: powershell
+        env:
+          PATH: ${{ steps.vendormsys.outputs.path }}
+        run: |
+          $gemDir = (ruby -e "puts Gem::Specification.find_by_name('gobject-introspection').gem_dir")
+          "GI_GEM_DIR=$gemDir" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          $src = Join-Path $gemDir 'ext\gobject-introspection\rb-gi-loader.c'
+          if (!(Test-Path $src)) { Write-Error "source not found: $src"; exit 1 }
+          $marked = (Select-String -Path $src -Pattern 'rb_gc_register_address\(&data->rb_converter\)' -Quiet)
+          if ($marked) { Write-Error "gem already carries the patch marker -- expected pristine"; exit 1 }
+          Write-Host "Confirmed pristine: $src"
+
+      - name: Write patch script
+        shell: powershell
+        run: |
+          @'
+          p = ARGV[0]; s = File.read(p)
+          if s.include?("rb_gc_register_address(&data->rb_converter)")
+            puts "already patched (source)"; exit 0
+          end
+
+          def apply!(s, old, new, want)
+            n = s.scan(old).size
+            abort("anchor count=#{n} (expected #{want}); gobject-introspection version mismatch? #{old[0, 60].inspect}") unless n == want
+            want == 1 ? s.sub(old, new) : s.gsub(old, new)
+          end
+
+          boxed_comment = [
+            "    /* Root the converter Proc via the address of its storage, tied to this",
+            "     * entry's lifetime. It was previously cached as a bare VALUE in this",
+            "     * g_malloc'd struct, invisible to the GC, so GC.compact could invalidate",
+            "     * the cached reference and the next conversion would call rb_funcall on",
+            "     * stale memory. rb_gc_register_address keeps the reference valid across",
+            "     * GC and compaction; the matching rb_gc_unregister_address in the free",
+            "     * callback releases the Proc when this converter entry is replaced. */",
+            "    rb_gc_register_address(&data->rb_converter);\n",
+          ].join("\n")
+          object_comment =
+            "    /* See rg_s_register_boxed_class_converter. */\n" \
+            "    rb_gc_register_address(&data->rb_converter);\n"
+
+          s = apply!(s,
+            "static const gchar *boxed_class_converters_name = \"@@boxed_class_converters\";\n" \
+            "static const gchar *object_class_converters_name = \"@@object_class_converters\";\n",
+            "", 1)
+          s = apply!(s, "    VALUE rb_converters;\n", "", 2)
+          s = apply!(s,
+            "    rb_ary_delete(data->rb_converters, data->rb_converter);\n",
+            "    rb_gc_unregister_address(&data->rb_converter);\n", 2)
+          s = apply!(s, "    VALUE boxed_class_converters;\n", "", 1)
+          s = apply!(s,
+            "    boxed_class_converters = rb_cv_get(klass, boxed_class_converters_name);\n" \
+            "    rb_ary_push(boxed_class_converters, data->rb_converter);\n",
+            boxed_comment, 1)
+          s = apply!(s, "    VALUE object_class_converters;\n", "", 1)
+          s = apply!(s,
+            "    object_class_converters = rb_cv_get(klass, object_class_converters_name);\n" \
+            "    rb_ary_push(object_class_converters, data->rb_converter);\n",
+            object_comment, 1)
+          s = apply!(s,
+            "    rb_cv_set(RG_TARGET_NAMESPACE, boxed_class_converters_name, rb_ary_new());\n" \
+            "    rb_cv_set(RG_TARGET_NAMESPACE, object_class_converters_name, rb_ary_new());\n",
+            "", 1)
+          s = s.gsub(/\n\n\n+/, "\n\n")
+
+          File.write(p, s)
+          puts "patched source (register_address + cleanup applied)"
+          '@ | Set-Content -Path patch_gi.rb -Encoding utf8
+
+      - name: Apply patch
+        shell: powershell
+        env:
+          PATH: ${{ steps.vendormsys.outputs.path }}
+        run: |
+          ruby patch_gi.rb "$env:GI_GEM_DIR\ext\gobject-introspection\rb-gi-loader.c"
+          if ($LASTEXITCODE -ne 0) { Write-Error "patch step failed"; exit $LASTEXITCODE }
+          $marked = (Select-String -Path "$env:GI_GEM_DIR\ext\gobject-introspection\rb-gi-loader.c" -Pattern 'rb_gc_register_address\(&data->rb_converter\)' -Quiet)
+          if (!$marked) { Write-Error "patch marker absent after patch"; exit 1 }
+
+      - name: Recompile gobject-introspection extension
+        shell: powershell
+        env:
+          PATH: ${{ steps.vendormsys.outputs.path }}
+          RI_DEVKIT: ''
+          CC: gcc
+          PKG_CONFIG: pkg-config
+        run: |
+          Push-Location "$env:GI_GEM_DIR\ext\gobject-introspection"
+          ruby extconf.rb
+          if ($LASTEXITCODE -ne 0) { Write-Error "extconf.rb failed"; exit $LASTEXITCODE }
+          # Resolve make via PATH rather than hardcoding a binary name/path --
+          # the vendored PATH from vendormsys already puts the right make on
+          # PATH, the same way `gem install gtk3` above already relied on it.
+          make
+          if ($LASTEXITCODE -ne 0) { Write-Error "make failed"; exit $LASTEXITCODE }
+          if (!(Test-Path 'gobject_introspection.so')) { Write-Error "gobject_introspection.so not produced"; exit 1 }
+          Pop-Location
+
+      - name: Install patched .so
+        shell: powershell
+        env:
+          PATH: ${{ steps.vendormsys.outputs.path }}
+        run: |
+          $built = "$env:GI_GEM_DIR\ext\gobject-introspection\gobject_introspection.so"
+          $loaded = (ruby -e "require 'gobject-introspection'; puts `$LOADED_FEATURES.grep(/gobject_introspection\.so\z/).first")
+          if (!$loaded) { Write-Error "could not resolve loaded gobject_introspection.so path"; exit 1 }
+          Copy-Item -Path $built -Destination $loaded -Force
+          Write-Host "Installed patched .so to $loaded"
+
+      - name: Write validation script
+        shell: powershell
+        run: |
+          @'
+          require "pango"
+          require "weakref"
+
+          failures = []
+
+          # Test 1: deterministic re-registration crash repro (fork not available
+          # on Windows Ruby the same way; use a subprocess instead so a real
+          # crash cannot take this whole job down).
+          repro = <<~'RUBY'
+            require "pango"
+            Pango::Loader.new(Pango).send(:convert_attribute_classes)
+            attr_list, = Pango.parse_markup("<b>hello</b> world")
+            klass = nil
+            attr_list.each { |it| it.attrs.each { |a| klass = a.class } }
+            exit(klass == Pango::AttrWeight ? 0 : 2)
+          RUBY
+          File.write("repro.rb", repro)
+          system(RbConfig.ruby, "repro.rb")
+          status = $?
+          if status.success?
+            puts "PASS: re-registering a boxed class converter did not crash, and it still resolves correctly"
+          elsif status.exitstatus.nil?
+            failures << "re-registration crashed (process terminated abnormally, exitstatus=nil)"
+          else
+            failures << "re-registration did not crash, but resolved the wrong class (exit #{status.exitstatus})"
+          end
+
+          # Test 2: forced compaction stress
+          begin
+            20.times do
+              GC.verify_compaction_references(expand_heap: true, toward: :empty)
+              attr_list, = Pango.parse_markup("<b>hello</b> world")
+              klass = nil
+              attr_list.each { |it| it.attrs.each { |a| klass = a.class } }
+              raise "wrong class #{klass.inspect}" unless klass == Pango::AttrWeight
+            end
+            puts "PASS: converter survived 20 rounds of forced compaction"
+          rescue => e
+            failures << "forced compaction test failed: #{e.class}: #{e.message}"
+          end
+
+          # Test 3: release-on-reregister (register_address's actual advantage over
+          # the mark_object approach -- confirms the old Proc becomes collectible)
+          begin
+            captured = []
+            GObjectIntrospection::Loader.singleton_class.prepend(Module.new do
+              define_method(:register_boxed_class_converter) do |gtype, &block|
+                captured << block
+                super(gtype, &block)
+              end
+            end)
+            Pango::Loader.new(Pango).send(:convert_attribute_classes)
+            first_ref = WeakRef.new(captured.last)
+            captured.clear
+            Pango::Loader.new(Pango).send(:convert_attribute_classes)
+            captured.clear
+            GC.start(full_mark: true, immediate_sweep: true)
+            GC.compact
+            alive = (first_ref.weakref_alive? rescue false)
+            if alive
+              failures << "old Proc was not released after re-registration (leaked)"
+            else
+              puts "PASS: old Proc released on replace"
+            end
+          rescue => e
+            failures << "release-on-reregister test failed: #{e.class}: #{e.message}"
+          end
+
+          if failures.empty?
+            puts "ALL TESTS PASSED"
+            exit 0
+          else
+            puts "FAILURES:"
+            failures.each { |f| puts "  - #{f}" }
+            exit 1
+          end
+          '@ | Set-Content -Path validate_gi_patch.rb -Encoding utf8
+
+      - name: Run validation
+        shell: powershell
+        env:
+          PATH: ${{ steps.vendormsys.outputs.path }}
+        run: |
+          ruby validate_gi_patch.rb
+          exit $LASTEXITCODE
