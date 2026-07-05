@@ -149,28 +149,37 @@ jobs:
 
           failures = []
 
-          # Test 0: glib2 property-retention fix (Doug's original reproduction).
-          # Independent of the gobject-introspection tests below -- a different
-          # bug, in a different gem.
-          begin
-            leaf_class = Class.new(GLib::Object) { type_register }
-            source_class = Class.new(GLib::Object) do
-              type_register
-              install_property(GLib::Param::Object.new("obj", "obj", "obj", leaf_class,
-                GLib::Param::READABLE | GLib::Param::WRITABLE))
-              define_method(:obj=) { |value| @obj = value }
-              define_method(:obj) { @obj }
-            end
-            owner_class = Class.new(GLib::Object) do
-              type_register
-              install_property(GLib::Param::Object.new("obj", "obj", "obj", leaf_class,
-                GLib::Param::WRITABLE))
-              define_method(:obj=) { |_value| }
-            end
+          # Test 0: glib2 property-retention fix (Doug's original reproduction,
+          # used verbatim -- real named top-level classes, not Class.new
+          # assigned to a local. type_register needs a real class name;
+          # Class.new's result stays anonymous (name == nil) unless assigned
+          # to a constant, which broke an earlier, "simplified" version of
+          # this test with "no implicit conversion of nil into String".
+          # Independent of the gobject-introspection tests below -- a
+          # different bug, in a different gem.
+          class Leaf < GLib::Object
+            type_register
+          end
 
-            source = source_class.new
-            owner  = owner_class.new
-            leaf   = leaf_class.new
+          class Source < GLib::Object
+            type_register
+            install_property(GLib::Param::Object.new("obj", "obj", "obj", Leaf,
+              GLib::Param::READABLE | GLib::Param::WRITABLE))
+            def obj=(value); @obj = value; end
+            def obj; @obj; end
+          end
+
+          class Owner < GLib::Object
+            type_register
+            install_property(GLib::Param::Object.new("obj", "obj", "obj", Leaf,
+              GLib::Param::WRITABLE))
+            def obj=(_value); end
+          end
+
+          begin
+            source = Source.new
+            owner  = Owner.new
+            leaf   = Leaf.new
             leaf_ref = WeakRef.new(leaf)
             source.obj = leaf
 
